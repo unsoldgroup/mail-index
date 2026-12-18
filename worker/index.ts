@@ -10,10 +10,11 @@ import { GmailRestAdapter } from '../src/source/adapters/gmail-rest/index.js';
 import { InsufficientScopeError } from '../src/source/index.js';
 import { AccountMismatchError, accessTokenProvider, exchangeToken, GMAIL_COMPOSE, GMAIL_MODIFY, GMAIL_READONLY, saveGrant, signPayload, signState, verifyGoogleIdentity, verifyPayload, verifyState } from './google-oauth.js';
 import { DEFAULT_JMAP_SESSION_URL, jmapSource, saveJmapAccount } from './jmap-accounts.js';
-import { enqueueJob, enqueueScheduledSyncs, jobStatus, runJob, type JobMessage } from './jobs.js';
+import { enqueueJob, enqueueScheduledSyncs, enqueueSyncJob, jobStatus, runJob, type JobMessage } from './jobs.js';
 import { triggerAdmin } from './triggers.js';
 import { agentCard, handleA2a } from './a2a.js';
 import { handleCrmRequest } from './crm-api.js';
+import { ingestWhatsappBatch, listWhatsappSources, whatsappSource } from './whatsapp.js';
 import type { AttachmentBucket } from './attachments.js';
 import { instrumentWorkerMcp, type TelemetryEnv } from './telemetry.js';
 
@@ -50,6 +51,16 @@ export interface Env extends TelemetryEnv {
   /** Comma-separated Account labels/addresses the InboxArchive RPC may archive in; unset means disabled (EXP-5030). */
   INBOX_ARCHIVE_ACCOUNTS?: string;
   ATTACHMENTS?: AttachmentBucket;
+  /**
+   * Comma-separated Accounts that see copies of the same mail (a Stalwart
+   * mailbox and the Gmail it forwards to). A message already published to the
+   * CRM by one of them, by RFC Message-ID, is not published again by another.
+   */
+  CRM_DEDUPE_ACCOUNTS?: string;
+  /** HMAC secret wa-mcp signs `/whatsapp/v1/ingest` batches with; unset refuses every batch. */
+  WHATSAPP_INGEST_SECRET?: string;
+  /** Comma-separated wa-mcp account ids (e.g. `ca-ua`) allowed to push; unset refuses every batch. */
+  WHATSAPP_INGEST_ACCOUNTS?: string;
 }
 
 function assertBindings(env: Partial<Env>): asserts env is Env {
@@ -83,8 +94,10 @@ export async function buildWorkerToolContext(env: Env, fetchImpl: typeof fetch =
   const { driver, repo } = await storage(env);
   const connected = await driver.prepare('SELECT account,scopes FROM google_tokens ORDER BY account').all() as { account: string; scopes: string }[];
   const jmap = new Map((await driver.prepare('SELECT account,session_url,username FROM jmap_accounts').all() as { account: string; session_url: string; username: string }[]).map((row) => [row.account, row]));
-  const labels = connected.length || jmap.size ? [...connected.map((row) => row.account), ...jmap.keys()] : ['default'];
-  const accounts = Object.fromEntries(labels.map((account) => [account, { adapter: jmap.has(account) ? 'jmap' as const : 'gmail-rest' as const, account }]));
+  const whatsapp = new Map((await listWhatsappSources(driver)).map((row) => [row.account, row]));
+  const labels = connected.length || jmap.size || whatsapp.size ? [...connected.map((row) => row.account), ...jmap.keys(), ...whatsapp.keys()] : ['default'];
+  const adapterFor = (account: string) => (jmap.has(account) ? 'jmap' as const : whatsapp.has(account) ? 'whatsapp' as const : 'gmail-rest' as const);
+  const accounts = Object.fromEntries(labels.map((account) => [account, { adapter: adapterFor(account), account }]));
   const scopes = new Map(connected.map((row) => [row.account, row.scopes]));
   return { repo, config: { accounts }, buildSource: (account) => {
     const label = account.account ?? '';
@@ -92,6 +105,8 @@ export async function buildWorkerToolContext(env: Env, fetchImpl: typeof fetch =
     // answer "the jmap adapter is read-only" / "drafts are not supported".
     const stored = jmap.get(label);
     if (stored) return jmapSource(driver, stored, env.TOKEN_ENC_KEY, fetchImpl);
+    const chat = whatsapp.get(label);
+    if (chat) return whatsappSource(driver, chat);
     const source = new GmailRestAdapter({ fetchImpl, tokenProvider: accessTokenProvider(driver, label, env, fetchImpl) });
     if (!scopes.get(label)?.includes(GMAIL_MODIFY)) Object.defineProperty(source, 'modify', { value: async () => { throw new InsufficientScopeError('gmail-rest', `/setup?account=${encodeURIComponent(label)}&writes=1`, 'Reconnect this Account with mailbox writes enabled.'); } });
     if (!scopes.get(label)?.split(' ').includes(GMAIL_COMPOSE)) Object.defineProperty(source, 'createDraft', { value: async () => { throw new InsufficientScopeError('gmail-rest', `/setup/google/start?account=${encodeURIComponent(label)}&drafts=1`, 'Reconnect this Account with drafts enabled.'); } });
@@ -105,6 +120,22 @@ export async function buildWorkerToolContext(env: Env, fetchImpl: typeof fetch =
 }
 
 export interface WorkerDependencies { fetchImpl?: typeof fetch }
+
+/** wa-mcp pushes archived chats here; each accepted batch queues that source's sync. */
+async function handleWhatsappIngest(request: Request, env: Env): Promise<Response> {
+  const { driver } = await storage(env);
+  const result = await ingestWhatsappBatch(driver, env, {
+    body: await request.text(),
+    timestamp: request.headers.get('x-mail-index-timestamp') ?? '',
+    signature: request.headers.get('x-mail-index-signature') ?? '',
+  });
+  // Reach back to the oldest message in the batch: a backfill pushes history
+  // older than the lookback window, and the default sync would never see it.
+  if (result.account && result.oldestTs !== undefined) {
+    result.body['jobId'] = await enqueueSyncJob(env, result.account, new Date((result.oldestTs - 1) * 1000).toISOString());
+  }
+  return Response.json(result.body, { status: result.status });
+}
 
 export async function handleAuthorizedRequest(request: Request, env: Partial<Env>, dependencies: WorkerDependencies = {}, ctx?: WorkerContext): Promise<Response> {
   assertBindings(env);
@@ -144,6 +175,8 @@ async function sessionCookie(email: string, env: Env): Promise<string> {
 export async function handlePublicRequest(request: Request, env: Partial<Env>, ctx: WorkerContext, dependencies: WorkerDependencies = {}): Promise<Response> {
   assertBindings(env); const url = new URL(request.url); const fetchImpl = dependencies.fetchImpl ?? fetch;
   if (request.method === 'GET' && url.pathname === '/.well-known/agent-card.json') return Response.json(agentCard(url.origin));
+  // Machine-to-machine, so outside OAuth: the HMAC over the exact body is the credential.
+  if (request.method === 'POST' && url.pathname === '/whatsapp/v1/ingest') return handleWhatsappIngest(request, env);
   if (request.method === 'GET' && url.pathname === '/healthz') { const { driver } = await storage(env); const schemaVersion = await getUserVersion(driver); return Response.json({ ok: true, name: 'mail-index', version: VERSION, schema_version: schemaVersion, migration_state: schemaVersion === SCHEMA_VERSION ? 'current' : 'pending' }); }
   if (url.pathname === '/authorize') {
     if (!env.OAUTH_PROVIDER) throw new Error('Missing OAuth provider helpers');
