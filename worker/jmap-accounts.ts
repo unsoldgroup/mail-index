@@ -3,6 +3,7 @@ import { JmapAdapter } from '../src/source/adapters/jmap/index.js';
 import type { MailSource } from '../src/source/index.js';
 import { accessTokenProvider, decryptRefreshToken, encryptRefreshToken } from './google-oauth.js';
 import { GmailRestAdapter } from '../src/source/adapters/gmail-rest/index.js';
+import { readWhatsappSource, whatsappSource } from './whatsapp.js';
 
 export const DEFAULT_JMAP_SESSION_URL = 'https://mail.unsold.group/.well-known/jmap';
 
@@ -33,10 +34,12 @@ export function jmapSource(driver: D1Driver, row: Pick<JmapAccountRow, 'account'
   });
 }
 
-/** Build the right source for an Account label: a stored JMAP mailbox, else its Google grant. */
+/** Build the right source for an Account label: a stored JMAP mailbox, a pushed WhatsApp session, else its Google grant. */
 export async function buildAccountSource(driver: D1Driver, env: { TOKEN_ENC_KEY: string; GOOGLE_CLIENT_ID: string; GOOGLE_CLIENT_SECRET: string }, account: string, fetchImpl: typeof fetch): Promise<MailSource> {
   const jmap = await readJmapAccount(driver, account);
   if (jmap) return jmapSource(driver, jmap, env.TOKEN_ENC_KEY, fetchImpl);
+  const whatsapp = await readWhatsappSource(driver, account);
+  if (whatsapp) return whatsappSource(driver, whatsapp);
   return new GmailRestAdapter({ fetchImpl, tokenProvider: accessTokenProvider(driver, account, env, fetchImpl) });
 }
 

@@ -773,6 +773,28 @@ const m025_derived_scope: Migration = {
   },
 };
 
+/**
+ * WhatsApp chats pushed by wa-mcp (one source per linked session), and an index
+ * that lets the CRM feed ask "was this RFC Message-ID already published by a
+ * sibling mailbox?" without scanning every event.
+ */
+const m026_whatsapp_sources: Migration = {
+  version: 26, name: 'WhatsApp sources and CRM dedupe index', up: async db => {
+    await db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_sources (
+      account TEXT PRIMARY KEY, wa_account TEXT NOT NULL UNIQUE, address TEXT, created_at TEXT NOT NULL
+    );`);
+    await db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_messages (
+      account TEXT NOT NULL, message_key TEXT NOT NULL, chat_jid TEXT NOT NULL, msg_id TEXT NOT NULL,
+      chat_name TEXT, is_group INTEGER NOT NULL DEFAULT 0, from_me INTEGER NOT NULL DEFAULT 0,
+      sender_jid TEXT, sender_name TEXT, chat_phone_e164 TEXT, sender_phone_e164 TEXT,
+      ts INTEGER NOT NULL, type TEXT, text TEXT, received_at TEXT NOT NULL,
+      PRIMARY KEY (account, message_key)
+    );`);
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ts ON whatsapp_messages(account, ts);');
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_crm_change_events_entity ON crm_change_events(account, entity_type, entity_key);');
+  },
+};
+
 export const MIGRATIONS: readonly Migration[] = [
   m001_initial,
   m002_thread_summary,
@@ -799,6 +821,7 @@ export const MIGRATIONS: readonly Migration[] = [
   m023_staff_link_revocation,
   m024_jmap_accounts,
   m025_derived_scope,
+  m026_whatsapp_sources,
 ];
 
 /**

@@ -122,6 +122,7 @@ test('authorized CRM API exposes source discovery, change pages, and coalesced r
       key: 'advisor-a',
       address: 'advisor@example.com',
       scopes: ['gmail.readonly'],
+      channel: 'email',
     }]);
 
     const changes = await handleAuthorizedRequest(new Request('https://worker.example/crm/v1/changes?limit=10'), env);

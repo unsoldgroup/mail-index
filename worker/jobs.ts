@@ -11,7 +11,7 @@ import { buildAccountSource } from './jmap-accounts.js';
 import { markQueueEnqueueFailed, queueFor } from './job-state.js';
 import type { Env } from './index.js';
 import { deliverWebhook, evaluateRules, type DeliveryParams } from './triggers.js';
-import { CrmChangeFeed, crmAccountAllowed, publishMessageChanges } from './crm-feed.js';
+import { CrmChangeFeed, crmAccountAllowed, crmPublishOptions, publishMessageChanges } from './crm-feed.js';
 import { notifyCrmCompletion } from './crm-webhook.js';
 import { storeMessageAttachments } from './attachments.js';
 
@@ -158,7 +158,7 @@ export async function enqueueScheduledSyncs(env: Env): Promise<string[]> {
   // expensive one: with no successful watermark the `since` below falls back to
   // the full lookback window, so every hour would replay a 12-month sweep that
   // can only fail. Skip it until the grant is repaired (see markAuthFailed).
-  const rows = await driver.prepare('SELECT account FROM google_tokens WHERE auth_error IS NULL UNION SELECT account FROM jmap_accounts WHERE auth_error IS NULL ORDER BY account').all() as { account: string }[];
+  const rows = await driver.prepare('SELECT account FROM google_tokens WHERE auth_error IS NULL UNION SELECT account FROM jmap_accounts WHERE auth_error IS NULL UNION SELECT account FROM whatsapp_sources ORDER BY account').all() as { account: string }[];
   const ids = await Promise.all(rows.map(async (row) => {
     const watermark = await driver.prepare(`SELECT finished_at FROM sync_runs WHERE account=? AND phase='sync' AND finished_at IS NOT NULL AND error IS NULL ORDER BY finished_at DESC LIMIT 1`).get(row.account) as { finished_at: string } | undefined;
     const minimumSince = configuredLookbackSince(env);
@@ -245,7 +245,7 @@ export async function runJob(env: Env, message: JobMessage, fetchImpl: typeof fe
         ? rows.map((batchRow) => batchRow.gmail_message_id)
         : [];
       const feed = new CrmChangeFeed(driver);
-      let terminalCursor = await publishMessageChanges(feed, repo, job.account, messageIds, job.jobId);
+      let terminalCursor = await publishMessageChanges(feed, repo, job.account, messageIds, job.jobId, crmPublishOptions(driver, env));
       const attachments = await storeMessageAttachments({ source, feed, bucket: env.ATTACHMENTS, account: job.account, messageIds, jobId: job.jobId });
       terminalCursor = attachments.lastCursor ?? terminalCursor;
       const nextAfter = messageIds[messageIds.length - 1] ?? after;
