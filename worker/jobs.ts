@@ -245,7 +245,10 @@ export async function runJob(env: Env, message: JobMessage, fetchImpl: typeof fe
         ? rows.map((batchRow) => batchRow.gmail_message_id)
         : [];
       const feed = new CrmChangeFeed(driver);
-      let terminalCursor = await publishMessageChanges(feed, repo, job.account, messageIds, job.jobId, crmPublishOptions(driver, env));
+      let terminalCursor = await publishMessageChanges(feed, repo, job.account, messageIds, job.jobId, {
+        ...crmPublishOptions(driver, env),
+        bodyFor: async (_account, id) => { const full = await source.getFull(id); return full?.bodyText ?? full?.bodyHtml ?? null; },
+      });
       const attachments = await storeMessageAttachments({ source, feed, bucket: env.ATTACHMENTS, account: job.account, messageIds, jobId: job.jobId });
       terminalCursor = attachments.lastCursor ?? terminalCursor;
       const nextAfter = messageIds[messageIds.length - 1] ?? after;

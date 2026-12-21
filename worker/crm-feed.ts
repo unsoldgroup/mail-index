@@ -1,7 +1,7 @@
 import type { StorageDriver } from '../src/index/driver.js';
 import type { Repo } from '../src/index/repo.js';
 import type { D1Driver } from '../src/index/drivers/d1.js';
-import { parseTernTripApproval } from '../src/intelligence/tern.js';
+import { isTernTripApprovalNotice, parseTernTripApproval } from '../src/intelligence/tern.js';
 import type { WhatsappRow } from '../src/source/adapters/whatsapp/index.js';
 import { D1WhatsappStore, readWhatsappSource } from './whatsapp.js';
 
@@ -141,6 +141,12 @@ export interface CrmPublishOptions {
   whatsappRow?: (account: string, messageId: string) => Promise<WhatsappRow | undefined>;
   /** True when a sibling mailbox already published this RFC Message-ID to the CRM. */
   publishedElsewhere?: (account: string, rfcMessageId: string) => Promise<boolean>;
+  /**
+   * The provider body of a Message whose body is not indexed yet. Asked only
+   * for a Tern "Trip Approval" notice: publishing does not wait for bodies, and
+   * the trip link that makes the approval actionable lives in the body.
+   */
+  bodyFor?: (account: string, messageId: string) => Promise<string | null>;
 }
 
 /**
@@ -235,10 +241,12 @@ export async function publishMessageChanges(
         ...(chat ? { whatsapp: whatsappPayload(chat) } : {}),
       },
     });
-    // A Tern "Trip Approval" notice is also a deal event. Only once the body
-    // is indexed, because the trip link lives there; keyed on the Message-ID
+    // A Tern "Trip Approval" notice is also a deal event. Only with a body,
+    // indexed or fetched, because the trip link lives there; keyed on the Message-ID
     // so a copy in a sibling mailbox or a re-publish never fires it twice.
-    const approval = chat || !row.body_text ? null : parseTernTripApproval({ from: row.from_addr, subject: row.subject, body: row.body_text });
+    const notice = !chat && isTernTripApprovalNotice({ from: row.from_addr, subject: row.subject });
+    const body = notice ? row.body_text ?? await options.bodyFor?.(account, id) ?? null : null;
+    const approval = notice && body ? parseTernTripApproval({ from: row.from_addr, subject: row.subject, body }) : null;
     if (approval) {
       const identity = row.rfc_message_id ?? `${account}:${id}`;
       cursor = await feed.append({

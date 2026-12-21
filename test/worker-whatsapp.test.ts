@@ -139,3 +139,23 @@ test('a Tern Trip Approval publishes one trip_approval event per Message-ID, onl
     );
   } finally { await mf.dispose(); }
 });
+
+test('a Tern notice published before its body is indexed reads the body from the source', async () => {
+  const { mf, driver } = await fixture();
+  try {
+    const repo = workerRepository(driver);
+    const feed = new CrmChangeFeed(driver);
+    const tern = { rfc: '<tern-2@tern.travel>', from: 'Tern <notifications@tern.travel>', subject: 'Trip Approval: Jones Falklands' };
+    await seed(driver, 'stalwart-ua', 'meta-tern', { ...tern, body: null });
+    await seed(driver, 'stalwart-ua', 'meta-other', { rfc: '<other@example.org>', body: null });
+    const asked: string[] = [];
+    const bodyFor = async (_account: string, id: string) => { asked.push(id); return '<a href="https://app.tern.travel/trips/trp_9/itineraries/itn_1">View</a>'; };
+    await publishMessageChanges(feed, repo, 'stalwart-ua', ['meta-tern', 'meta-other'], 'job', { bodyFor });
+    await publishMessageChanges(feed, repo, 'stalwart-ua', ['meta-tern'], 'job', { bodyFor });
+    const approvals = (await feed.read({ limit: 50 })).events.filter((e) => e.entityType === 'trip_approval');
+    assert.equal(approvals.length, 1);
+    assert.equal(approvals[0]?.payload['tripId'], 'trp_9');
+    assert.deepEqual([...new Set(asked)], ['meta-tern'], 'only a Tern notice costs a provider read');
+  } finally { await mf.dispose(); }
+});
+

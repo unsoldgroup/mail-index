@@ -43,6 +43,11 @@ function splitNames(value: string): string[] {
     .filter((name) => name.length > 1 && name.length <= 80 && !/@|https?:/i.test(name));
 }
 
+/** True for a Tern "Trip Approval" notice by sender and subject alone, before its body is read. */
+export function isTernTripApprovalNotice(input: { from: string | null; subject: string | null }): boolean {
+  return fromTern(input.from) && SUBJECT.test(input.subject ?? '');
+}
+
 export function parseTernTripApproval(input: { from: string | null; subject: string | null; body: string | null }): TernTripApproval | null {
   if (!fromTern(input.from)) return null;
   const subject = SUBJECT.exec(input.subject ?? '');
