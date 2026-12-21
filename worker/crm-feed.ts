@@ -1,5 +1,9 @@
 import type { StorageDriver } from '../src/index/driver.js';
 import type { Repo } from '../src/index/repo.js';
+import type { D1Driver } from '../src/index/drivers/d1.js';
+import { isTernTripApprovalNotice, parseTernTripApproval } from '../src/intelligence/tern.js';
+import type { WhatsappRow } from '../src/source/adapters/whatsapp/index.js';
+import { D1WhatsappStore, readWhatsappSource } from './whatsapp.js';
 
 export type CrmChangeOperation = 'upsert' | 'tombstone';
 
@@ -127,6 +131,65 @@ export class CrmChangeFeed {
   }
 }
 
+/** The Accounts named in CRM_DEDUPE_ACCOUNTS. */
+export function crmDedupeAccounts(env: { CRM_DEDUPE_ACCOUNTS?: string }): string[] {
+  return (env.CRM_DEDUPE_ACCOUNTS ?? '').split(',').map((entry) => entry.trim()).filter(Boolean);
+}
+
+export interface CrmPublishOptions {
+  /** The chat row behind a WhatsApp Account's message; undefined for every mailbox. */
+  whatsappRow?: (account: string, messageId: string) => Promise<WhatsappRow | undefined>;
+  /** True when a sibling mailbox already published this RFC Message-ID to the CRM. */
+  publishedElsewhere?: (account: string, rfcMessageId: string) => Promise<boolean>;
+  /**
+   * The provider body of a Message whose body is not indexed yet. Asked only
+   * for a Tern "Trip Approval" notice: publishing does not wait for bodies, and
+   * the trip link that makes the approval actionable lives in the body.
+   */
+  bodyFor?: (account: string, messageId: string) => Promise<string | null>;
+}
+
+/**
+ * The Deployment's lookups for {@link publishMessageChanges}. Dedupe is first
+ * publisher wins: whichever sibling mailbox publishes a Message-ID first owns
+ * it, so the result is the same whatever order the two mailboxes sync in.
+ */
+export function crmPublishOptions(driver: D1Driver, env: { CRM_DEDUPE_ACCOUNTS?: string }): CrmPublishOptions {
+  const group = crmDedupeAccounts(env);
+  const stores = new Map<string, D1WhatsappStore | null>();
+  return {
+    whatsappRow: async (account, messageId) => {
+      if (!stores.has(account)) stores.set(account, (await readWhatsappSource(driver, account)) ? new D1WhatsappStore(driver, account) : null);
+      return stores.get(account)?.getRow(messageId);
+    },
+    publishedElsewhere: async (account, rfcMessageId) => {
+      const others = group.filter((entry) => entry !== account);
+      if (!group.includes(account) || others.length === 0) return false;
+      const hit = await driver.prepare(
+        `SELECT 1 FROM messages m JOIN crm_change_events e
+            ON e.account=m.account AND e.entity_type='message' AND e.entity_key=m.gmail_message_id
+          WHERE m.rfc_message_id=? AND m.account IN (${others.map(() => '?').join(',')}) LIMIT 1`,
+      ).get(rfcMessageId, ...others);
+      return hit !== undefined && hit !== null;
+    },
+  };
+}
+
+function whatsappPayload(row: WhatsappRow): Record<string, unknown> {
+  return {
+    chatJid: row.chatJid,
+    chatName: row.chatName,
+    isGroup: row.isGroup,
+    fromMe: row.fromMe,
+    chatPhoneE164: row.chatPhoneE164,
+    senderPhoneE164: row.senderPhoneE164,
+    senderName: row.senderName,
+    // A 1:1 chat WhatsApp exposes only by linked-device id: there is no phone
+    // to match a Person on, so the CRM must send it to review.
+    lidOnly: !row.isGroup && row.chatPhoneE164 === null,
+  };
+}
+
 export async function publishMessageChanges(
   feed: CrmChangeFeed,
   repo: Pick<Repo, 'getMessage'>,
@@ -136,11 +199,14 @@ export async function publishMessageChanges(
   // recorded: crm_change_events has no Job column, so there is nowhere to put it
   // without a migration. Underscored so it does not read as a dropped write.
   _jobId: string,
+  options: CrmPublishOptions = {},
 ): Promise<string | undefined> {
   let cursor: string | undefined;
   for (const id of messageIds) {
     const row = await repo.getMessage(account, id);
     if (!row) continue;
+    if (row.rfc_message_id && await options.publishedElsewhere?.(account, row.rfc_message_id)) continue;
+    const chat = await options.whatsappRow?.(account, id);
     cursor = await feed.append({
       account,
       entityType: 'message',
@@ -171,8 +237,27 @@ export async function publishMessageChanges(
         isBulk: row.is_list === 1,
         bodyMarkdown: row.body_text,
         extractedNewContent: row.body_text,
+        channel: chat ? 'whatsapp' : 'email',
+        ...(chat ? { whatsapp: whatsappPayload(chat) } : {}),
       },
     });
+    // A Tern "Trip Approval" notice is also a deal event. Only with a body,
+    // indexed or fetched, because the trip link lives there; keyed on the Message-ID
+    // so a copy in a sibling mailbox or a re-publish never fires it twice.
+    const notice = !chat && isTernTripApprovalNotice({ from: row.from_addr, subject: row.subject });
+    const body = notice ? row.body_text ?? await options.bodyFor?.(account, id) ?? null : null;
+    const approval = notice && body ? parseTernTripApproval({ from: row.from_addr, subject: row.subject, body }) : null;
+    if (approval) {
+      const identity = row.rfc_message_id ?? `${account}:${id}`;
+      cursor = await feed.append({
+        account,
+        entityType: 'trip_approval',
+        entityKey: `tern:${identity}`,
+        operation: 'upsert',
+        dedupeKey: `trip_approval:tern:${identity}`,
+        payload: { provider: 'tern', ...approval, providerMessageKey: id, rfcMessageId: row.rfc_message_id, subject: row.subject, occurredAt: row.internal_date },
+      });
+    }
   }
   return cursor;
 }

@@ -43,6 +43,8 @@ export function providerUrl(account: AccountConfig, id: string): string {
       return `https://mail.google.com/mail/u/0/#all/${id}`;
     case 'jmap':
       throw new Error('jmap Accounts have no provider web deep link');
+    case 'whatsapp':
+      throw new Error('whatsapp Accounts have no provider web deep link');
     default: {
       // Exhaustiveness guard: a new adapter id must add its URL shape here too.
       const unknown: never = account.adapter;
