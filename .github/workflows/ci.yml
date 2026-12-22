@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-test-lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat' }}
     steps:
       # Actions pinned to full commit SHAs (supply-chain hardening) — a moved
       # tag can't change what runs. Comments record the human-readable version.
