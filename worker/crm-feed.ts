@@ -165,10 +165,16 @@ export function crmPublishOptions(driver: D1Driver, env: { CRM_DEDUPE_ACCOUNTS?:
     publishedElsewhere: async (account, rfcMessageId) => {
       const others = group.filter((entry) => entry !== account);
       if (!group.includes(account) || others.length === 0) return false;
+      // A published Message's dedupe_key starts `message:<account>:<id>:`, so
+      // a range on the unique dedupe_key index finds it without a new index on
+      // the large event table (';' sorts right after ':').
       const hit = await driver.prepare(
-        `SELECT 1 FROM messages m JOIN crm_change_events e
-            ON e.account=m.account AND e.entity_type='message' AND e.entity_key=m.gmail_message_id
-          WHERE m.rfc_message_id=? AND m.account IN (${others.map(() => '?').join(',')}) LIMIT 1`,
+        `SELECT 1 FROM messages m
+          WHERE m.rfc_message_id=? AND m.account IN (${others.map(() => '?').join(',')})
+            AND EXISTS (SELECT 1 FROM crm_change_events e
+                         WHERE e.dedupe_key >= 'message:' || m.account || ':' || m.gmail_message_id || ':'
+                           AND e.dedupe_key <  'message:' || m.account || ':' || m.gmail_message_id || ';')
+          LIMIT 1`,
       ).get(rfcMessageId, ...others);
       return hit !== undefined && hit !== null;
     },
