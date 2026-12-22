@@ -105,7 +105,7 @@ const INLINE_ENRICH_BATCH = 50;
 const CORRESPONDENT_CHUNK = 25;
 const CORRESPONDENT_CAP = 500;
 
-export async function enqueueJob(env: Env, kind: JobKind, account: string, params: Record<string, unknown> = {}): Promise<string> {
+export async function enqueueJob(env: Env, kind: JobKind, account: string, params: Record<string, unknown> = {}, options: { coalesce?: boolean } = {}): Promise<string> {
   const driver = new D1Driver(env.DB); await runMigrations(driver);
   const now = new Date(); const nowIso = now.toISOString();
   // Two leases, because "wedged" and "waiting" are different conditions. A
@@ -121,7 +121,7 @@ export async function enqueueJob(env: Env, kind: JobKind, account: string, param
     WHERE kind=? AND account=? AND status='queued' AND created_at < ?`)
     .run('queued Job was never delivered', nowIso, kind, account, queuedBefore);
   const existing = await driver.prepare(`SELECT id FROM jobs WHERE kind=? AND account=? AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1`).get(kind, account) as { id: string } | undefined;
-  if (existing) return existing.id;
+  if (existing && options.coalesce !== false) return existing.id;
   const id = crypto.randomUUID();
   await driver.prepare(`INSERT INTO jobs(id,kind,account,params_json,status,progress_json,created_at) VALUES(?,?,?,?,?,?,?)`)
     .run(id, kind, account, JSON.stringify(params), 'queued', '{}', nowIso);
@@ -144,6 +144,18 @@ export function enqueueSyncJob(env: Env, account: string, since?: string): Promi
  */
 export function enqueueCrmBackfillJob(env: Env, account: string, after = ''): Promise<string> {
   return enqueueJob(env, 'crm_backfill', account, { after });
+}
+
+/**
+ * Publish exactly these Messages: what one sync just fetched. A sync used to
+ * queue the full-history walk above, so every hourly tick re-read the whole
+ * mailbox from the provider (one getFull per Message) just to find the handful
+ * of new ones, which burned the Gmail quota and the Job lease. Not coalesced:
+ * folding into a live Job would drop these ids, and publishing is idempotent
+ * (dedupe_key), so two Jobs for one Account cannot double-publish.
+ */
+export function enqueueCrmPublishJob(env: Env, account: string, messageIds: readonly string[]): Promise<string> {
+  return enqueueJob(env, 'crm_backfill', account, { messageIds: [...messageIds] }, { coalesce: false });
 }
 
 /** One invocation's worth of history; the job re-enqueues itself until drained. */
@@ -236,11 +248,18 @@ export async function runJob(env: Env, message: JobMessage, fetchImpl: typeof fe
       progress['delivery'] = { delivered: true, delivery_id: job.params['deliveryId'] };
     } else if (job.kind === 'crm_backfill') {
       const after = typeof job.params['after'] === 'string' ? job.params['after'] : '';
+      // A sync names its new Messages; only an explicit backfill walks history.
+      const listed = Array.isArray(job.params['messageIds'])
+        ? (job.params['messageIds'] as unknown[]).filter((id): id is string => typeof id === 'string')
+        : null;
       // Keyed on the table's own primary key, so the cursor survives a
       // restart and never revisits a Message.
-      const rows = await driver.prepare(
-        `SELECT gmail_message_id FROM messages WHERE account=? AND gmail_message_id > ? ORDER BY gmail_message_id LIMIT ?`,
-      ).all(job.account, after, CRM_BACKFILL_BATCH) as { gmail_message_id: string }[];
+      const rows = listed
+        ? listed.slice(0, CRM_BACKFILL_BATCH).map((id) => ({ gmail_message_id: id }))
+        : await driver.prepare(
+          `SELECT gmail_message_id FROM messages WHERE account=? AND gmail_message_id > ? ORDER BY gmail_message_id LIMIT ?`,
+        ).all(job.account, after, CRM_BACKFILL_BATCH) as { gmail_message_id: string }[];
+      const remaining = listed ? listed.slice(CRM_BACKFILL_BATCH) : [];
       const messageIds = crmAccountAllowed(env, job.account)
         ? rows.map((batchRow) => batchRow.gmail_message_id)
         : [];
@@ -252,8 +271,10 @@ export async function runJob(env: Env, message: JobMessage, fetchImpl: typeof fe
       const attachments = await storeMessageAttachments({ source, feed, bucket: env.ATTACHMENTS, account: job.account, messageIds, jobId: job.jobId });
       terminalCursor = attachments.lastCursor ?? terminalCursor;
       const nextAfter = messageIds[messageIds.length - 1] ?? after;
-      const drained = messageIds.length < CRM_BACKFILL_BATCH;
-      progress['crm_backfill'] = { published: messageIds.length, attachments, after, next_after: nextAfter, drained };
+      const drained = listed ? remaining.length === 0 : messageIds.length < CRM_BACKFILL_BATCH;
+      progress['crm_backfill'] = listed
+        ? { published: messageIds.length, attachments, listed: listed.length, remaining: remaining.length, drained }
+        : { published: messageIds.length, attachments, after, next_after: nextAfter, drained };
       await update('running', progress);
       await notifyCrmCompletion({
         url: env.CRM_WEBHOOK_URL,
@@ -265,7 +286,10 @@ export async function runJob(env: Env, message: JobMessage, fetchImpl: typeof fe
       console.log(JSON.stringify({ event: 'job_finish', job_id: job.jobId, kind: job.kind, counts: { published: messageIds.length } }));
       // Enqueued only after this job is done: enqueueJob coalesces onto a live
       // job for the same kind and account, so an earlier call would no-op.
-      if (!drained) await enqueueCrmBackfillJob(env, job.account, nextAfter);
+      if (!drained) {
+        if (listed) await enqueueCrmPublishJob(env, job.account, remaining);
+        else await enqueueCrmBackfillJob(env, job.account, nextAfter);
+      }
       return;
     } else if (job.kind === 'sync' || job.kind === 'backfill') {
       const sync = await syncMetadata({
@@ -303,7 +327,7 @@ export async function runJob(env: Env, message: JobMessage, fetchImpl: typeof fe
       const eligible = crmAccountAllowed(env, job.account) ? sync.messageIds : [];
       progress['crm'] = { published: 0, deferred: eligible.length };
       if (eligible.length > 0) {
-        progress['crm_backfill'] = { queued_job: await enqueueCrmBackfillJob(env, job.account) };
+        progress['crm_backfill'] = { queued_job: await enqueueCrmPublishJob(env, job.account, eligible) };
       }
       await update('running', progress);
       // The graph is rebuilt over the WHOLE mailbox, so it is O(N) work and

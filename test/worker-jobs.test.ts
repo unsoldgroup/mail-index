@@ -5,7 +5,7 @@ import { D1Driver } from '../dist/index/drivers/d1.js';
 import { Repo } from '../dist/index/repo.js';
 import { runMigrations } from '../dist/index/migrations.js';
 import { saveGrant } from '../dist-worker/worker/google-oauth.js';
-import { CRM_BACKFILL_BATCH, enqueueCrmBackfillJob, enqueueJob, enqueueScheduledSyncs, jobStatus, runJob } from '../dist-worker/worker/jobs.js';
+import { CRM_BACKFILL_BATCH, enqueueCrmBackfillJob, enqueueCrmPublishJob, enqueueJob, enqueueScheduledSyncs, jobStatus, runJob } from '../dist-worker/worker/jobs.js';
 import worker from '../dist-worker/worker/index.js';
 import { evaluateRules, triggerAdmin } from '../dist-worker/worker/triggers.js';
 import { nextBackfillSlice, BACKFILL_FLOOR } from '../dist/index/settings.js';
@@ -613,6 +613,36 @@ test('a sync tick defers all CRM publication to bounded crm_backfill jobs', asyn
     await runJob(env, next as never, bulkGmailFetch(total));
     const complete = await driver.prepare('SELECT count(*) AS n FROM crm_change_events').get() as { n: number };
     assert.equal(complete.n, total, 'the separate jobs drain every message');
+  } finally { await mf.dispose(); }
+});
+
+test('a sync publishes only the Messages it fetched, never re-walking history', async () => {
+  const { mf, env, driver, sent } = await fixture();
+  try {
+    // Already indexed before this tick: the hourly publish must not touch it.
+    await driver.prepare(`INSERT INTO messages(account,gmail_message_id,thread_id,internal_date,subject,from_addr,to_addr,body_state) VALUES(?,?,?,?,?,?,?,?)`)
+      .run('acct-a', '0-old', 't-old', 1_600_000_000_000, 'Old', 'person@example.com', 'a@example.com', 'meta');
+    const jobId = await enqueueJob(env, 'sync', 'acct-a', {});
+    sent.length = 0;
+    await runJob(env, { jobId, kind: 'sync', account: 'acct-a', params: {} }, bulkGmailFetch(3));
+    const publish = sent.find((m) => (m as { kind: string }).kind === 'crm_backfill') as { params: { messageIds?: string[] } } | undefined;
+    assert.ok(publish?.params.messageIds, 'the sync names the Messages to publish');
+    assert.equal(publish.params.messageIds.length, 3);
+    assert.ok(!publish.params.messageIds.includes('0-old'));
+    await runJob(env, publish as never, bulkGmailFetch(3));
+    const old = await driver.prepare(`SELECT count(*) AS n FROM crm_change_events WHERE entity_key LIKE '0-old%'`).get() as { n: number };
+    assert.equal(old.n, 0, 'history stays with the explicit backfill');
+    const all = await driver.prepare(`SELECT count(*) AS n FROM crm_change_events WHERE entity_type='message'`).get() as { n: number };
+    assert.equal(all.n, 3);
+  } finally { await mf.dispose(); }
+});
+
+test('a listed publish is not folded into a live Job for the same Account', async () => {
+  const { mf, env } = await fixture();
+  try {
+    const walk = await enqueueCrmBackfillJob(env, 'acct-a');
+    const listed = await enqueueCrmPublishJob(env, 'acct-a', ['m1']);
+    assert.notEqual(listed, walk, 'folding would drop the new ids');
   } finally { await mf.dispose(); }
 });
 
