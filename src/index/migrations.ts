@@ -774,9 +774,10 @@ const m025_derived_scope: Migration = {
 };
 
 /**
- * WhatsApp chats pushed by wa-mcp (one source per linked session), and an index
- * that lets the CRM feed ask "was this RFC Message-ID already published by a
- * sibling mailbox?" without scanning every event.
+ * WhatsApp chats pushed by wa-mcp (one source per linked session). The CRM
+ * feed's sibling dedupe reads the existing dedupe_key index: an index on
+ * crm_change_events(account, entity_type, entity_key) ran D1 out of memory
+ * (SQLITE_NOMEM) on the live 1.8M-row table and took the Worker down.
  */
 const m026_whatsapp_sources: Migration = {
   version: 26, name: 'WhatsApp sources and CRM dedupe index', up: async db => {
@@ -791,7 +792,6 @@ const m026_whatsapp_sources: Migration = {
       PRIMARY KEY (account, message_key)
     );`);
     await db.exec('CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_ts ON whatsapp_messages(account, ts);');
-    await db.exec('CREATE INDEX IF NOT EXISTS idx_crm_change_events_entity ON crm_change_events(account, entity_type, entity_key);');
   },
 };
 
